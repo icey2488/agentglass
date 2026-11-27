@@ -40,12 +40,20 @@ import { SKIP_DIRS } from "./gitwork.ts";
 // pseudo-terminal (python3's pty, util-linux `script`) plus setsid job control
 // and SIGWINCH resize, none of which exist on Windows — ConPTY would be a
 // separate integration (issue #98). So Windows is a first-class "off" state at
-// the SAME seam as the env-var kill switch: the panel greys its buttons, the
-// PTY socket is never opened, and the overlay reads the reason off the wire —
-// rather than a shell that opens and then dies on the first spawn. This gate is
-// server-side on purpose: the shell runs here, so process.platform is the host
-// that matters, not the browser's navigator (a Windows laptop can open a
-// dashboard served by a Linux box, and that terminal works fine).
+// the SAME seam as the env-var kill switch: the panel greys its buttons and
+// the overlay reads the reason off the wire. The client may still try a
+// socket once — its first connect never waits on asking first, so an enabled
+// host pays no round trip — and this route refuses the WebSocket upgrade
+// itself (403, before any socket exists) as the server-side backstop: the
+// shell runs here, so process.platform is the host that matters, not the
+// browser's navigator (a Windows laptop can open a dashboard served by a
+// Linux box, and that terminal works fine). What stops the loop that refusal
+// used to cause is downstream of here: a browser WebSocket reads that 403 as
+// a plain dropped connection, so the client probes this same route with a
+// plain GET after a close that never went live (web/src/lib/api.ts
+// probeTerminalDisabled, read by maybeReconnect in
+// web/src/components/TerminalPanel.tsx), recognises this exact refusal, and
+// stops retrying rather than opening another doomed socket.
 const IS_WINDOWS = process.platform === "win32";
 // Windows first — the PTY backend needs POSIX, so no env or config toggle can
 // turn it on there. Otherwise the env/config layer decides, resolved the same

@@ -15,7 +15,7 @@
 export type TermState = "ready" | "loading" | "error" | "empty" | "notmux";
 
 export interface TermStateInput {
-  status: "idle" | "connecting" | "live" | "exited" | "error" | "unauthorized";
+  status: "idle" | "connecting" | "live" | "exited" | "error" | "unauthorized" | "disabled";
   /** The server reported tmux on this shell (now or before the socket dropped). */
   tmux: boolean;
   /** The server said a tmux frame is coming and it has not arrived. */
@@ -32,7 +32,7 @@ export interface TermStateInput {
 }
 
 export function termState(i: TermStateInput): TermState {
-  if (i.status === "unauthorized") return "ready";
+  if (i.status === "unauthorized" || i.status === "disabled") return "ready";
   if (i.due) return "loading";
   if (i.tmux) {
     if (i.status === "connecting" || (i.status === "error" && i.retrying)) return "loading";

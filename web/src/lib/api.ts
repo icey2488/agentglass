@@ -386,6 +386,43 @@ export async function probeAuth(): Promise<"ok" | "unauthorized" | "offline"> {
   }
 }
 
+/** The three answers {@link probeTerminalDisabled} can settle on. "offline"
+ *  covers a thrown fetch, never a status the server actually sent. */
+export type TerminalProbeResult = "disabled" | "enabled-or-unknown" | "offline";
+
+/** Read a plain GET to `/terminal/pty` for the one answer that means the host
+ *  has turned the terminal off: server/src/index.ts refuses it with 403 and
+ *  this exact body before any WebSocket upgrade is attempted, for both the
+ *  Windows gate and the config/env kill switch (server/src/terminal.ts
+ *  TERMINAL_DISABLED_REASON). Every other response — the 426 an enabled host
+ *  gives a non-upgrade GET, a 401, a CSRF refusal — means "cannot tell", which
+ *  this treats the same as "ask again next time" rather than guessing enabled. */
+export function classifyTerminalProbe(status: number, body: string): TerminalProbeResult {
+  if (status !== 403) return "enabled-or-unknown";
+  try {
+    const parsed = JSON.parse(body) as { error?: string };
+    return parsed?.error === "terminal is disabled" ? "disabled" : "enabled-or-unknown";
+  } catch {
+    return "enabled-or-unknown";
+  }
+}
+
+/** Tell a host that has switched the terminal off apart from one that merely
+ *  dropped a socket before it went live. A plain GET to the PTY route (no
+ *  upgrade headers, so `srv.upgrade` never runs and no PTY is spawned) gets
+ *  refused before any socket exists either way, which a browser WebSocket
+ *  can't read — this fetch can. See {@link classifyTerminalProbe} for what
+ *  tells the two refusals apart. */
+export async function probeTerminalDisabled(): Promise<TerminalProbeResult> {
+  try {
+    await whenServerUp();
+    const r = await fetch(SERVER + "/terminal/pty", { headers: authHeaders() });
+    return classifyTerminalProbe(r.status, await r.text());
+  } catch {
+    return "offline";
+  }
+}
+
 /**
  * Ask for a token, persist it, and reload so every fetch/WS picks it up. The
  * recovery path when a server starts requiring a token, or rotates it, after

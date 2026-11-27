@@ -81,7 +81,7 @@ import { tabCardRef, twins } from "../lib/tabCard.ts";
 import { paneAtCorner, paneFoot } from "../lib/paneBox.ts";
 import { paneActionsMode, paneMarker, subscribePaneActions } from "../lib/paneActionsPref.ts";
 import { useClickupSetup } from "../lib/clickupSetup.ts";
-import { api, IS_DEMO, onRelay, ptyWsUrl, relayReady, relayTicketSoon, relayTurnedAway, hasToken, probeAuth, reauthPrompt, whenServerUp } from "../lib/api.ts";
+import { api, IS_DEMO, onRelay, ptyWsUrl, relayReady, relayTicketSoon, relayTurnedAway, hasToken, probeAuth, probeTerminalDisabled, reauthPrompt, whenServerUp } from "../lib/api.ts";
 import { coverIsUp, refusalFinal, useCoverHold } from "../lib/cover.ts";
 import { shellSettled } from "../lib/coverStep.ts";
 import { playDemoSession } from "../lib/demoTerm.ts";
@@ -148,6 +148,7 @@ const SESS_DOT: Record<SessStatus, { color: string; label: string }> = {
   exited: { color: "var(--text2)", label: "Exited" },
   error: { color: "var(--error-ink)", label: "Disconnected" },
   unauthorized: { color: "var(--error-ink)", label: "Unauthorized" },
+  disabled: { color: "var(--text2)", label: "Disabled" },
 };
 const repoName = (p: string) => p.split("/").pop() || p;
 
@@ -194,7 +195,7 @@ const TERM_FONT = '"SF Mono", SFMono-Regular, ui-monospace, "Cascadia Code", Men
 
 
 // --- persistent per-repo shell sessions (outlive the panel) ------------------
-type SessStatus = "idle" | "connecting" | "live" | "exited" | "error" | "unauthorized";
+type SessStatus = "idle" | "connecting" | "live" | "exited" | "error" | "unauthorized" | "disabled";
 type Sess = {
   id: string;             // many shells can share a repo, so the id is the key
   root: string;
@@ -676,8 +677,47 @@ function settle(s: Sess) {
   notify(s);
 }
 
+/**
+ * Set once {@link maybeReconnect} reads the server's own "terminal is
+ * disabled" answer (Windows, config, the env kill switch) off a probed GET to
+ * `/terminal/pty` — see probeTerminalDisabled in lib/api.ts. Shared by every
+ * session on this page, because the answer is a property of the host, not of
+ * one shell: the session that happened to close first and discover it should
+ * not be the only one that stops retrying.
+ */
+let terminalKnownDisabled = false;
+
+/** Whether a session may even try to open a PTY socket right now. False once
+ *  {@link maybeReconnect} has read the server's "terminal is disabled" answer
+ *  off the probe — see the comment on {@link terminalKnownDisabled} above.
+ *  Both {@link connect} and {@link maybeReconnect} read this before doing
+ *  anything that would open or schedule a socket. */
+export function maySessionConnect(): boolean { return !terminalKnownDisabled; }
+
+/** Test-only: undoes a probe's "disabled" verdict so one test file's gate
+ *  does not leak into the next — `bun test` shares one process across every
+ *  file in the suite. */
+export function __setTerminalKnownDisabledForTest(v: boolean): void { terminalKnownDisabled = v; }
+
+/** Put a session into the disabled state without opening anything: clears any
+ *  pending retry and marks it so the Reconnect button and Enter-to-reconnect
+ *  both stand down. Called both by the session that discovered the gate and
+ *  by {@link connect} on behalf of any session that tries after it. */
+function markTerminalDisabled(s: Sess): void {
+  if (s.retryTimer) { clearTimeout(s.retryTimer); s.retryTimer = null; }
+  s.retries = 0;
+  if (s.status === "disabled") return;
+  s.status = "disabled";
+  notify(s);
+}
+
 function connect(s: Sess) {
   if (s.ws || IS_DEMO) return;
+  // A host that has already told us the terminal is off must never see
+  // another socket: every caller (Enter, run-in-shell, the Reconnect button,
+  // a scheduled retry) goes through here, so this one guard covers all of
+  // them once the gate is known.
+  if (!maySessionConnect()) { markTerminalDisabled(s); return; }
   s.status = "connecting";
   notify(s);
   // The first terminal of a page would beat its relay ticket to the door: see relayReady.
@@ -847,15 +887,28 @@ const RETRY_MS = [400, 800, 1500, 3000, 5000, 8000];
 const MAX_RETRIES = 15;
 
 /** Decide whether to keep reconnecting after a socket dropped. A close before
- *  the shell ever went live, on a token-protected server, is almost always the
- *  401 that rejects the WS upgrade — unreadable off a browser WebSocket — so we
- *  probe an authenticated endpoint to tell an auth wall from a plain outage and
- *  stop retrying (with a way back) instead of spinning forever. */
+ *  the shell ever went live is almost always one of two refusals a browser
+ *  WebSocket can't read off its own close event — a 401 (token-protected
+ *  server) or a 403 (terminal switched off on this host) — so both get an
+ *  HTTP probe that *can* read the status, in parallel, rather than paying for
+ *  them one after the other on every dropped socket. Either probe stops the
+ *  retries (with a way back for the auth case; none for "disabled", since
+ *  nothing short of a different host turns that around). */
 async function maybeReconnect(s: Sess, wasLive: boolean) {
-  if (!wasLive && hasToken()) {
-    const state = await probeAuth();
+  if (!wasLive) {
+    if (!maySessionConnect()) { markTerminalDisabled(s); return; }
+    const needsAuth = hasToken();
+    const [termState, authState] = await Promise.all([
+      probeTerminalDisabled(),
+      needsAuth ? probeAuth() : Promise.resolve<"ok" | "unauthorized" | "offline">("ok"),
+    ]);
     if (s.ws) return; // a manual reconnect (Enter / ⟲) beat us to it
-    if (state === "unauthorized") {
+    if (termState === "disabled") {
+      terminalKnownDisabled = true;
+      markTerminalDisabled(s);
+      return;
+    }
+    if (needsAuth && authState === "unauthorized") {
       if (s.retryTimer) { clearTimeout(s.retryTimer); s.retryTimer = null; }
       s.retries = 0;
       s.status = "unauthorized";
